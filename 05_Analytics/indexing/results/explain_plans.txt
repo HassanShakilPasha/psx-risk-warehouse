@@ -1,0 +1,148 @@
+===== Q1 one stock's price history (symbol = OGDC) - BEFORE INDEX =====
+Gather Merge  (cost=26017.95..26104.99 rows=746 width=26) (actual time=170.491..176.828 rows=2903 loops=1)
+  Workers Planned: 2
+  Workers Launched: 2
+  Buffers: shared hit=23859 read=4208
+  ->  Sort  (cost=25017.92..25018.86 rows=373 width=26) (actual time=79.312..79.376 rows=968 loops=3)
+        Sort Key: d.full_date
+        Sort Method: quicksort  Memory: 132kB
+        Buffers: shared hit=23859 read=4208
+        Worker 0:  Sort Method: quicksort  Memory: 101kB
+        Worker 1:  Sort Method: quicksort  Memory: 25kB
+        ->  Nested Loop  (cost=28.13..25001.99 rows=373 width=26) (actual time=18.362..79.094 rows=968 loops=3)
+              Buffers: shared hit=23843 read=4208
+              ->  Hash Join  (cost=27.85..24889.99 rows=373 width=26) (actual time=18.325..77.680 rows=968 loops=3)
+                    Hash Cond: (f.stock_key = s.stock_key)
+                    Buffers: shared hit=15133 read=4208
+                    ->  Parallel Seq Scan on fact_daily_stock_price f  (cost=0.00..23695.51 rows=442851 width=30) (actual time=0.329..38.890 rows=354281 loops=3)
+                          Buffers: shared hit=15059 read=4208
+                    ->  Hash  (cost=27.84..27.84 rows=1 width=4) (actual time=0.696..0.697 rows=2 loops=2)
+                          Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                          Buffers: shared hit=26
+                          ->  Seq Scan on dim_stock s  (cost=0.00..27.84 rows=1 width=4) (actual time=0.615..0.680 rows=2 loops=2)
+                                Filter: (symbol = 'OGDC'::text)
+                                Rows Removed by Filter: 1185
+                                Buffers: shared hit=26
+              ->  Index Scan using dim_date_pkey on dim_date d  (cost=0.28..0.30 rows=1 width=8) (actual time=0.001..0.001 rows=1 loops=2903)
+                    Index Cond: (date_key = f.date_key)
+                    Buffers: shared hit=8710
+Planning:
+  Buffers: shared hit=17
+Planning Time: 0.749 ms
+Execution Time: 177.083 ms
+
+===== Q1 one stock's price history (symbol = OGDC) - AFTER INDEX =====
+Sort  (cost=2296.04..2298.28 rows=895 width=26) (actual time=7.279..7.535 rows=2903 loops=1)
+  Sort Key: d.full_date
+  Sort Method: quicksort  Memory: 232kB
+  Buffers: shared hit=128
+  ->  Hash Join  (cost=162.56..2252.16 rows=895 width=26) (actual time=3.138..6.279 rows=2903 loops=1)
+        Hash Cond: (f.date_key = d.date_key)
+        Buffers: shared hit=128
+        ->  Nested Loop  (cost=0.71..2087.96 rows=895 width=26) (actual time=0.080..2.022 rows=2903 loops=1)
+              Buffers: shared hit=73
+              ->  Index Scan using ix_dim_stock_symbol on dim_stock s  (cost=0.28..8.29 rows=1 width=4) (actual time=0.046..0.050 rows=2 loops=1)
+                    Index Cond: (symbol = 'OGDC'::text)
+                    Buffers: shared hit=3
+              ->  Index Scan using ix_fdsp_stock_date on fact_daily_stock_price f  (cost=0.43..2068.47 rows=1120 width=30) (actual time=0.023..0.536 rows=1452 loops=2)
+                    Index Cond: (stock_key = s.stock_key)
+                    Buffers: shared hit=70
+        ->  Hash  (cost=102.49..102.49 rows=4749 width=8) (actual time=2.893..2.894 rows=4749 loops=1)
+              Buckets: 8192  Batches: 1  Memory Usage: 250kB
+              Buffers: shared hit=55
+              ->  Seq Scan on dim_date d  (cost=0.00..102.49 rows=4749 width=8) (actual time=0.225..1.372 rows=4749 loops=1)
+                    Buffers: shared hit=55
+Planning:
+  Buffers: shared hit=25
+Planning Time: 1.006 ms
+Execution Time: 7.953 ms
+
+===== Q2 High-tier stock-days per stock in 2025 - BEFORE INDEX =====
+HashAggregate  (cost=23637.57..23649.43 rows=949 width=20) (actual time=41.821..41.916 rows=383 loops=1)
+  Group Key: stock_key
+  Batches: 1  Memory Usage: 129kB
+  Buffers: shared hit=3196
+  ->  Bitmap Heap Scan on fact_daily_stock_price f  (cost=2456.41..23485.50 rows=20276 width=12) (actual time=9.645..32.351 rows=23090 loops=1)
+        Recheck Cond: ((date_key >= 20250101) AND (date_key <= 20251231))
+        Filter: (risk_tier_key = 3)
+        Rows Removed by Filter: 92174
+        Heap Blocks: exact=2725
+        Buffers: shared hit=3196
+        ->  Bitmap Index Scan on fact_daily_stock_price_pkey  (cost=0.00..2451.34 rows=100691 width=0) (actual time=8.747..8.747 rows=115264 loops=1)
+              Index Cond: ((date_key >= 20250101) AND (date_key <= 20251231))
+              Buffers: shared hit=471
+Planning Time: 0.224 ms
+Execution Time: 42.146 ms
+
+===== Q2 High-tier stock-days per stock in 2025 - AFTER INDEX =====
+HashAggregate  (cost=1025.83..1037.69 rows=949 width=20) (actual time=14.873..14.997 rows=383 loops=1)
+  Group Key: stock_key
+  Batches: 1  Memory Usage: 129kB
+  Buffers: shared hit=118
+  ->  Index Only Scan using ix_fdsp_tier_date on fact_daily_stock_price f  (cost=0.43..871.48 rows=20580 width=12) (actual time=0.036..6.325 rows=23090 loops=1)
+        Index Cond: ((risk_tier_key = 3) AND (date_key >= 20250101) AND (date_key <= 20251231))
+        Heap Fetches: 0
+        Buffers: shared hit=118
+Planning Time: 0.305 ms
+Execution Time: 15.128 ms
+
+===== Q3 limit-down events per stock - BEFORE INDEX =====
+HashAggregate  (cost=1640.10..1650.44 rows=1034 width=12) (actual time=19.200..19.318 rows=835 loops=1)
+  Group Key: stock_key
+  Batches: 1  Memory Usage: 129kB
+  Buffers: shared hit=513
+  ->  Seq Scan on fact_market_event e  (cost=0.00..1518.55 rows=24310 width=4) (actual time=0.021..12.734 rows=24665 loops=1)
+        Filter: (event_type_key = 3)
+        Rows Removed by Filter: 55779
+        Buffers: shared hit=513
+Planning Time: 0.183 ms
+Execution Time: 19.402 ms
+
+===== Q3 limit-down events per stock - AFTER INDEX =====
+GroupAggregate  (cost=0.29..657.27 rows=1031 width=12) (actual time=0.050..10.023 rows=835 loops=1)
+  Group Key: stock_key
+  Buffers: shared hit=26
+  ->  Index Only Scan using ix_fme_type_stock on fact_market_event e  (cost=0.29..524.59 rows=24474 width=4) (actual time=0.024..4.319 rows=24665 loops=1)
+        Index Cond: (event_type_key = 3)
+        Heap Fetches: 0
+        Buffers: shared hit=26
+Planning Time: 0.204 ms
+Execution Time: 10.166 ms
+
+===== Q4 one sector's daily series (Commercial Banks) - BEFORE INDEX =====
+Sort  (cost=2459.37..2465.01 rows=2258 width=20) (actual time=10.055..10.228 rows=2903 loops=1)
+  Sort Key: f.date_key
+  Sort Method: quicksort  Memory: 210kB
+  Buffers: shared hit=1048
+  InitPlan 1
+    ->  Seq Scan on dim_sector  (cost=0.00..16.38 rows=3 width=4) (actual time=0.008..0.012 rows=1 loops=1)
+          Filter: (sector_name = 'Commercial Banks'::text)
+          Rows Removed by Filter: 45
+          Buffers: shared hit=1
+  ->  Seq Scan on fact_sector_daily f  (cost=0.00..2317.21 rows=2258 width=20) (actual time=0.025..9.274 rows=2903 loops=1)
+        Filter: (sector_key = (InitPlan 1).col1)
+        Rows Removed by Filter: 98714
+        Buffers: shared hit=1048
+Planning Time: 0.126 ms
+Execution Time: 10.362 ms
+
+===== Q4 one sector's daily series (Commercial Banks) - AFTER INDEX =====
+Sort  (cost=1263.17..1268.82 rows=2258 width=20) (actual time=4.157..4.939 rows=2903 loops=1)
+  Sort Key: f.date_key
+  Sort Method: quicksort  Memory: 210kB
+  Buffers: shared hit=568
+  InitPlan 1
+    ->  Seq Scan on dim_sector  (cost=0.00..16.38 rows=3 width=4) (actual time=0.025..0.034 rows=1 loops=1)
+          Filter: (sector_name = 'Commercial Banks'::text)
+          Rows Removed by Filter: 45
+          Buffers: shared hit=1
+  ->  Bitmap Heap Scan on fact_sector_daily f  (cost=45.79..1121.02 rows=2258 width=20) (actual time=0.564..2.809 rows=2903 loops=1)
+        Recheck Cond: (sector_key = (InitPlan 1).col1)
+        Heap Blocks: exact=557
+        Buffers: shared hit=568
+        ->  Bitmap Index Scan on ix_fsd_sector_date  (cost=0.00..45.23 rows=2258 width=0) (actual time=0.403..0.404 rows=2903 loops=1)
+              Index Cond: (sector_key = (InitPlan 1).col1)
+              Buffers: shared hit=11
+Planning Time: 0.252 ms
+Execution Time: 5.315 ms
+

@@ -1,0 +1,333 @@
+-- =====================================================================================
+-- PSX Market Risk Data Warehouse - Phase 3
+-- 04_indexing.sql : query optimisation  -  EXPLAIN ANALYZE before / CREATE INDEX / after
+--
+-- Four workload queries that the dashboard and the analytics run often. Each one is
+-- measured without the Phase 3 index, then the index is created and it is measured again.
+-- Compare "Execution Time" (actual ms) and the top-line "cost=..." (planner estimate).
+--
+-- How to run in pgAdmin: run STEP 0, then each EXPLAIN on its own (select + F5),
+-- copy the plan text, then STEP 2, then each EXPLAIN again.
+-- (Indexes already in place from Phase 2: the primary keys and ux_dim_stock_current.)
+-- =====================================================================================
+-- =====================================================================================
+-- STEP 0. Clean start: remove the Phase 3 indexes (if a previous run created them)
+--         and refresh planner statistics.
+-- =====================================================================================
+DROP INDEX IF EXISTS project_dw.ix_fdsp_stock_date;
+DROP INDEX
+DROP INDEX IF EXISTS project_dw.ix_dim_stock_symbol;
+DROP INDEX
+DROP INDEX IF EXISTS project_dw.ix_fdsp_tier_date;
+DROP INDEX
+DROP INDEX IF EXISTS project_dw.ix_fme_type_stock;
+DROP INDEX
+DROP INDEX IF EXISTS project_dw.ix_fsd_sector_date;
+DROP INDEX
+ANALYZE project_dw.fact_daily_stock_price;
+ANALYZE
+ANALYZE project_dw.fact_market_event;
+ANALYZE
+ANALYZE project_dw.fact_sector_daily;
+ANALYZE
+ANALYZE project_dw.dim_stock;
+ANALYZE
+-- =====================================================================================
+-- STEP 1. BEFORE indexing
+-- =====================================================================================
+-- B1. Full price history of one stock (stock drill-down page; all SCD2 versions)
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT d.full_date, f.close_price, f.volume, f.volatility_20d
+FROM project_dw.fact_daily_stock_price f
+JOIN project_dw.dim_stock s ON s.stock_key = f.stock_key
+JOIN project_dw.dim_date  d ON d.date_key  = f.date_key
+WHERE s.symbol = 'OGDC'
+ORDER BY d.full_date;
+                                                                            QUERY PLAN                                                                             
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Gather Merge  (cost=26017.95..26104.99 rows=746 width=26) (actual time=128.928..139.939 rows=2903 loops=1)
+   Workers Planned: 2
+   Workers Launched: 2
+   Buffers: shared hit=22745 read=5384
+   ->  Sort  (cost=25017.92..25018.86 rows=373 width=26) (actual time=91.100..91.159 rows=968 loops=3)
+         Sort Key: d.full_date
+         Sort Method: quicksort  Memory: 66kB
+         Buffers: shared hit=22745 read=5384
+         Worker 0:  Sort Method: quicksort  Memory: 66kB
+         Worker 1:  Sort Method: quicksort  Memory: 101kB
+         ->  Nested Loop  (cost=28.13..25001.99 rows=373 width=26) (actual time=26.546..90.670 rows=968 loops=3)
+               Buffers: shared hit=22729 read=5384
+               ->  Hash Join  (cost=27.85..24889.99 rows=373 width=26) (actual time=26.471..87.845 rows=968 loops=3)
+                     Hash Cond: (f.stock_key = s.stock_key)
+                     Buffers: shared hit=14019 read=5383
+                     ->  Parallel Seq Scan on fact_daily_stock_price f  (cost=0.00..23695.51 rows=442851 width=30) (actual time=0.331..45.469 rows=354281 loops=3)
+                           Buffers: shared hit=13884 read=5383
+                     ->  Hash  (cost=27.84..27.84 rows=1 width=4) (actual time=1.230..1.231 rows=2 loops=3)
+                           Buckets: 1024  Batches: 1  Memory Usage: 9kB
+                           Buffers: shared hit=39
+                           ->  Seq Scan on dim_stock s  (cost=0.00..27.84 rows=1 width=4) (actual time=1.163..1.216 rows=2 loops=3)
+                                 Filter: (symbol = 'OGDC'::text)
+                                 Rows Removed by Filter: 1185
+                                 Buffers: shared hit=39
+               ->  Index Scan using dim_date_pkey on dim_date d  (cost=0.28..0.30 rows=1 width=8) (actual time=0.002..0.002 rows=1 loops=2903)
+                     Index Cond: (date_key = f.date_key)
+                     Buffers: shared hit=8710 read=1
+ Planning:
+   Buffers: shared hit=177 read=2
+ Planning Time: 7.889 ms
+ Execution Time: 140.176 ms
+(31 rows)
+
+-- B2. High-tier stock-days per stock in one year (Q4). risk_tier_key 3 = High (static key)
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT f.stock_key, COUNT(*) AS high_days, AVG(f.volatility_20d) AS avg_vol
+FROM project_dw.fact_daily_stock_price f
+WHERE f.risk_tier_key = 3
+  AND f.date_key BETWEEN 20250101 AND 20251231
+GROUP BY f.stock_key;
+                                                                      QUERY PLAN                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ HashAggregate  (cost=23738.36..23750.34 rows=959 width=20) (actual time=27.850..27.919 rows=383 loops=1)
+   Group Key: stock_key
+   Batches: 1  Memory Usage: 129kB
+   Buffers: shared hit=3196
+   ->  Bitmap Heap Scan on fact_daily_stock_price f  (cost=2512.81..23584.49 rows=20515 width=12) (actual time=8.250..21.790 rows=23090 loops=1)
+         Recheck Cond: ((date_key >= 20250101) AND (date_key <= 20251231))
+         Filter: (risk_tier_key = 3)
+         Rows Removed by Filter: 92174
+         Heap Blocks: exact=2725
+         Buffers: shared hit=3196
+         ->  Bitmap Index Scan on fact_daily_stock_price_pkey  (cost=0.00..2507.68 rows=103125 width=0) (actual time=7.783..7.783 rows=115264 loops=1)
+               Index Cond: ((date_key >= 20250101) AND (date_key <= 20251231))
+               Buffers: shared hit=471
+ Planning:
+   Buffers: shared hit=20 read=4
+ Planning Time: 0.282 ms
+ Execution Time: 28.106 ms
+(17 rows)
+
+-- B3. Limit-down events per stock (Q14). event_type_key 3 = LIMIT_DOWN (static key)
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT e.stock_key, COUNT(*) AS limit_down_events
+FROM project_dw.fact_market_event e
+WHERE e.event_type_key = 3
+GROUP BY e.stock_key;
+                                                          QUERY PLAN                                                          
+------------------------------------------------------------------------------------------------------------------------------
+ HashAggregate  (cost=1642.58..1652.83 rows=1025 width=12) (actual time=9.471..9.574 rows=835 loops=1)
+   Group Key: stock_key
+   Batches: 1  Memory Usage: 129kB
+   Buffers: shared hit=513
+   ->  Seq Scan on fact_market_event e  (cost=0.00..1518.55 rows=24806 width=4) (actual time=0.011..5.847 rows=24665 loops=1)
+         Filter: (event_type_key = 3)
+         Rows Removed by Filter: 55779
+         Buffers: shared hit=513
+ Planning:
+   Buffers: shared hit=14
+ Planning Time: 0.151 ms
+ Execution Time: 9.644 ms
+(12 rows)
+
+-- B4. Daily time series of one sector (sector trend visual)
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT f.date_key, f.avg_volatility_20d, f.sector_volume
+FROM project_dw.fact_sector_daily f
+WHERE f.sector_key = (SELECT sector_key FROM project_dw.dim_sector WHERE sector_name = 'Commercial Banks')
+ORDER BY f.date_key;
+                                                         QUERY PLAN                                                          
+-----------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=2459.37..2465.01 rows=2258 width=20) (actual time=8.939..9.117 rows=2903 loops=1)
+   Sort Key: f.date_key
+   Sort Method: quicksort  Memory: 210kB
+   Buffers: shared hit=1048
+   InitPlan 1
+     ->  Seq Scan on dim_sector  (cost=0.00..16.38 rows=3 width=4) (actual time=0.021..0.029 rows=1 loops=1)
+           Filter: (sector_name = 'Commercial Banks'::text)
+           Rows Removed by Filter: 45
+           Buffers: shared hit=1
+   ->  Seq Scan on fact_sector_daily f  (cost=0.00..2317.21 rows=2258 width=20) (actual time=0.053..8.057 rows=2903 loops=1)
+         Filter: (sector_key = (InitPlan 1).col1)
+         Rows Removed by Filter: 98714
+         Buffers: shared hit=1048
+ Planning:
+   Buffers: shared hit=53 read=2
+ Planning Time: 3.947 ms
+ Execution Time: 9.269 ms
+(17 rows)
+
+-- =====================================================================================
+-- STEP 2. Create B-tree indexes
+--   The primary keys lead with date_key, so they cannot serve filters on stock, tier,
+--   event type or sector alone. Each index puts the filter column first.
+-- =====================================================================================
+-- B1: stock first, date second -> one index range scan per stock, already in date order
+CREATE INDEX ix_fdsp_stock_date  ON project_dw.fact_daily_stock_price (stock_key, date_key);
+CREATE INDEX
+-- B1: symbol lookup over all SCD2 versions (ux_dim_stock_current only covers current rows)
+CREATE INDEX ix_dim_stock_symbol ON project_dw.dim_stock (symbol);
+CREATE INDEX
+-- B2: equality on tier + range on date; INCLUDE makes it a covering (index-only) scan
+CREATE INDEX ix_fdsp_tier_date   ON project_dw.fact_daily_stock_price (risk_tier_key, date_key) INCLUDE (stock_key, volatility_20d);
+CREATE INDEX
+-- B3: equality on event type, grouped by stock -> covering index
+CREATE INDEX ix_fme_type_stock   ON project_dw.fact_market_event (event_type_key, stock_key);
+CREATE INDEX
+-- B4: sector first, date second
+CREATE INDEX ix_fsd_sector_date  ON project_dw.fact_sector_daily (sector_key, date_key);
+CREATE INDEX
+-- VACUUM updates the visibility map so index-only scans can skip the table
+-- (run it on its own line in pgAdmin; it cannot run inside a transaction block)
+VACUUM ANALYZE project_dw.fact_daily_stock_price;
+VACUUM
+VACUUM ANALYZE project_dw.fact_market_event;
+VACUUM
+VACUUM ANALYZE project_dw.fact_sector_daily;
+VACUUM
+VACUUM ANALYZE project_dw.dim_stock;
+VACUUM
+-- =====================================================================================
+-- STEP 3. AFTER indexing (same four queries)
+-- =====================================================================================
+-- A1
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT d.full_date, f.close_price, f.volume, f.volatility_20d
+FROM project_dw.fact_daily_stock_price f
+JOIN project_dw.dim_stock s ON s.stock_key = f.stock_key
+JOIN project_dw.dim_date  d ON d.date_key  = f.date_key
+WHERE s.symbol = 'OGDC'
+ORDER BY d.full_date;
+                                                                               QUERY PLAN                                                                                
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=2300.67..2302.90 rows=895 width=26) (actual time=5.987..6.286 rows=2903 loops=1)
+   Sort Key: d.full_date
+   Sort Method: quicksort  Memory: 232kB
+   Buffers: shared hit=116 read=12
+   ->  Hash Join  (cost=162.56..2256.78 rows=895 width=26) (actual time=1.482..4.957 rows=2903 loops=1)
+         Hash Cond: (f.date_key = d.date_key)
+         Buffers: shared hit=116 read=12
+         ->  Nested Loop  (cost=0.71..2092.58 rows=895 width=26) (actual time=0.099..2.330 rows=2903 loops=1)
+               Buffers: shared hit=61 read=12
+               ->  Index Scan using ix_dim_stock_symbol on dim_stock s  (cost=0.28..8.29 rows=1 width=4) (actual time=0.045..0.047 rows=2 loops=1)
+                     Index Cond: (symbol = 'OGDC'::text)
+                     Buffers: shared hit=1 read=2
+               ->  Index Scan using ix_fdsp_stock_date on fact_daily_stock_price f  (cost=0.43..2073.08 rows=1121 width=30) (actual time=0.030..0.664 rows=1452 loops=2)
+                     Index Cond: (stock_key = s.stock_key)
+                     Buffers: shared hit=60 read=10
+         ->  Hash  (cost=102.49..102.49 rows=4749 width=8) (actual time=1.335..1.337 rows=4749 loops=1)
+               Buckets: 8192  Batches: 1  Memory Usage: 250kB
+               Buffers: shared hit=55
+               ->  Seq Scan on dim_date d  (cost=0.00..102.49 rows=4749 width=8) (actual time=0.022..0.689 rows=4749 loops=1)
+                     Buffers: shared hit=55
+ Planning:
+   Buffers: shared hit=59 read=5
+ Planning Time: 1.066 ms
+ Execution Time: 6.804 ms
+(24 rows)
+
+-- A2
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT f.stock_key, COUNT(*) AS high_days, AVG(f.volatility_20d) AS avg_vol
+FROM project_dw.fact_daily_stock_price f
+WHERE f.risk_tier_key = 3
+  AND f.date_key BETWEEN 20250101 AND 20251231
+GROUP BY f.stock_key;
+                                                                            QUERY PLAN                                                                            
+------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ HashAggregate  (cost=1053.67..1065.52 rows=948 width=20) (actual time=17.638..17.758 rows=383 loops=1)
+   Group Key: stock_key
+   Batches: 1  Memory Usage: 129kB
+   Buffers: shared hit=1 read=117
+   ->  Index Only Scan using ix_fdsp_tier_date on fact_daily_stock_price f  (cost=0.43..895.36 rows=21108 width=12) (actual time=0.174..8.334 rows=23090 loops=1)
+         Index Cond: ((risk_tier_key = 3) AND (date_key >= 20250101) AND (date_key <= 20251231))
+         Heap Fetches: 0
+         Buffers: shared hit=1 read=117
+ Planning Time: 0.275 ms
+ Execution Time: 17.929 ms
+(10 rows)
+
+-- A3
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT e.stock_key, COUNT(*) AS limit_down_events
+FROM project_dw.fact_market_event e
+WHERE e.event_type_key = 3
+GROUP BY e.stock_key;
+                                                                         QUERY PLAN                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+ GroupAggregate  (cost=0.29..664.48 rows=1034 width=12) (actual time=0.064..8.258 rows=835 loops=1)
+   Group Key: stock_key
+   Buffers: shared hit=1 read=25
+   ->  Index Only Scan using ix_fme_type_stock on fact_market_event e  (cost=0.29..530.17 rows=24793 width=4) (actual time=0.048..4.509 rows=24665 loops=1)
+         Index Cond: (event_type_key = 3)
+         Heap Fetches: 0
+         Buffers: shared hit=1 read=25
+ Planning:
+   Buffers: shared hit=14
+ Planning Time: 0.179 ms
+ Execution Time: 8.377 ms
+(11 rows)
+
+-- A4
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT f.date_key, f.avg_volatility_20d, f.sector_volume
+FROM project_dw.fact_sector_daily f
+WHERE f.sector_key = (SELECT sector_key FROM project_dw.dim_sector WHERE sector_name = 'Commercial Banks')
+ORDER BY f.date_key;
+                                                               QUERY PLAN                                                               
+----------------------------------------------------------------------------------------------------------------------------------------
+ Sort  (cost=1263.17..1268.82 rows=2258 width=20) (actual time=3.801..4.078 rows=2903 loops=1)
+   Sort Key: f.date_key
+   Sort Method: quicksort  Memory: 210kB
+   Buffers: shared hit=558 read=10
+   InitPlan 1
+     ->  Seq Scan on dim_sector  (cost=0.00..16.38 rows=3 width=4) (actual time=0.012..0.017 rows=1 loops=1)
+           Filter: (sector_name = 'Commercial Banks'::text)
+           Rows Removed by Filter: 45
+           Buffers: shared hit=1
+   ->  Bitmap Heap Scan on fact_sector_daily f  (cost=45.79..1121.02 rows=2258 width=20) (actual time=0.750..2.424 rows=2903 loops=1)
+         Recheck Cond: (sector_key = (InitPlan 1).col1)
+         Heap Blocks: exact=557
+         Buffers: shared hit=558 read=10
+         ->  Bitmap Index Scan on ix_fsd_sector_date  (cost=0.00..45.23 rows=2258 width=0) (actual time=0.664..0.664 rows=2903 loops=1)
+               Index Cond: (sector_key = (InitPlan 1).col1)
+               Buffers: shared hit=1 read=10
+ Planning:
+   Buffers: shared hit=15
+ Planning Time: 0.184 ms
+ Execution Time: 4.441 ms
+(20 rows)
+
+-- =====================================================================================
+-- STEP 4. Index inventory and size (storage cost of the optimisation)
+-- =====================================================================================
+SELECT i.schemaname, i.tablename, i.indexname,
+       pg_size_pretty(pg_relation_size((i.schemaname || '.' || i.indexname)::regclass)) AS index_size,
+       i.indexdef
+FROM pg_indexes i
+WHERE i.schemaname = 'project_dw'
+ORDER BY i.tablename, i.indexname;
+ schemaname |       tablename        |             indexname              | index_size |                                                                   indexdef                                                                    
+------------+------------------------+------------------------------------+------------+-----------------------------------------------------------------------------------------------------------------------------------------------
+ project_dw | dim_date               | dim_date_full_date_key             | 120 kB     | CREATE UNIQUE INDEX dim_date_full_date_key ON project_dw.dim_date USING btree (full_date)
+ project_dw | dim_date               | dim_date_pkey                      | 120 kB     | CREATE UNIQUE INDEX dim_date_pkey ON project_dw.dim_date USING btree (date_key)
+ project_dw | dim_event_type         | dim_event_type_event_type_code_key | 16 kB      | CREATE UNIQUE INDEX dim_event_type_event_type_code_key ON project_dw.dim_event_type USING btree (event_type_code)
+ project_dw | dim_event_type         | dim_event_type_pkey                | 16 kB      | CREATE UNIQUE INDEX dim_event_type_pkey ON project_dw.dim_event_type USING btree (event_type_key)
+ project_dw | dim_policy_action      | dim_policy_action_action_name_key  | 16 kB      | CREATE UNIQUE INDEX dim_policy_action_action_name_key ON project_dw.dim_policy_action USING btree (action_name)
+ project_dw | dim_policy_action      | dim_policy_action_pkey             | 16 kB      | CREATE UNIQUE INDEX dim_policy_action_pkey ON project_dw.dim_policy_action USING btree (policy_action_key)
+ project_dw | dim_risk_tier          | dim_risk_tier_pkey                 | 16 kB      | CREATE UNIQUE INDEX dim_risk_tier_pkey ON project_dw.dim_risk_tier USING btree (risk_tier_key)
+ project_dw | dim_risk_tier          | dim_risk_tier_tier_name_key        | 16 kB      | CREATE UNIQUE INDEX dim_risk_tier_tier_name_key ON project_dw.dim_risk_tier USING btree (tier_name)
+ project_dw | dim_sector             | dim_sector_pkey                    | 16 kB      | CREATE UNIQUE INDEX dim_sector_pkey ON project_dw.dim_sector USING btree (sector_key)
+ project_dw | dim_sector             | dim_sector_sector_code_key         | 16 kB      | CREATE UNIQUE INDEX dim_sector_sector_code_key ON project_dw.dim_sector USING btree (sector_code)
+ project_dw | dim_stock              | dim_stock_pkey                     | 48 kB      | CREATE UNIQUE INDEX dim_stock_pkey ON project_dw.dim_stock USING btree (stock_key)
+ project_dw | dim_stock              | ix_dim_stock_symbol                | 40 kB      | CREATE INDEX ix_dim_stock_symbol ON project_dw.dim_stock USING btree (symbol)
+ project_dw | dim_stock              | ux_dim_stock_current               | 40 kB      | CREATE UNIQUE INDEX ux_dim_stock_current ON project_dw.dim_stock USING btree (symbol) WHERE is_current
+ project_dw | fact_daily_stock_price | fact_daily_stock_price_pkey        | 30 MB      | CREATE UNIQUE INDEX fact_daily_stock_price_pkey ON project_dw.fact_daily_stock_price USING btree (date_key, stock_key)
+ project_dw | fact_daily_stock_price | ix_fdsp_stock_date                 | 23 MB      | CREATE INDEX ix_fdsp_stock_date ON project_dw.fact_daily_stock_price USING btree (stock_key, date_key)
+ project_dw | fact_daily_stock_price | ix_fdsp_tier_date                  | 41 MB      | CREATE INDEX ix_fdsp_tier_date ON project_dw.fact_daily_stock_price USING btree (risk_tier_key, date_key) INCLUDE (stock_key, volatility_20d)
+ project_dw | fact_market_daily      | fact_market_daily_pkey             | 80 kB      | CREATE UNIQUE INDEX fact_market_daily_pkey ON project_dw.fact_market_daily USING btree (date_key)
+ project_dw | fact_market_event      | fact_market_event_pkey             | 3424 kB    | CREATE UNIQUE INDEX fact_market_event_pkey ON project_dw.fact_market_event USING btree (date_key, stock_key, event_type_key)
+ project_dw | fact_market_event      | ix_fme_type_stock                  | 616 kB     | CREATE INDEX ix_fme_type_stock ON project_dw.fact_market_event USING btree (event_type_key, stock_key)
+ project_dw | fact_policy_decision   | fact_policy_decision_pkey          | 16 kB      | CREATE UNIQUE INDEX fact_policy_decision_pkey ON project_dw.fact_policy_decision USING btree (date_key)
+ project_dw | fact_sector_daily      | fact_sector_daily_pkey             | 3000 kB    | CREATE UNIQUE INDEX fact_sector_daily_pkey ON project_dw.fact_sector_daily USING btree (date_key, sector_key)
+ project_dw | fact_sector_daily      | ix_fsd_sector_date                 | 2240 kB    | CREATE INDEX ix_fsd_sector_date ON project_dw.fact_sector_daily USING btree (sector_key, date_key)
+(22 rows)
+
